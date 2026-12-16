@@ -1,0 +1,321 @@
+---
+title: "GA4-4: SQL Pack (Individual)"
+subtitle: "Milestone 4: BigQuery GoogleSQL on GA4 Export Data"
+author: "Daisy Hernandez"
+date: today
+format:
+  html:
+    toc: true
+    toc-title: "Contents"
+    toc-depth: 3
+    number-sections: true
+    smooth-scroll: true
+    embed-resources: true
+    code-fold: show
+    code-tools: true
+    theme: cosmo
+execute:
+  warning: false
+  message: false
+---
+
+# Purpose
+
+This SQL pack shows that I can write and interpret BigQuery GoogleSQL on GA4 export data. It covers filtering and date scoping, grouping and aggregation, extracting event parameters with `UNNEST(event_params)`, modular queries with CTEs, and joining derived tables. Every query is written so a teammate can reuse it for our analytics mart (Milestone 5) and later milestones.
+
+**Data source.** All queries use the public GA4 sample export for the Google Merchandise Store, `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`, which covers November 1, 2020 to January 31, 2021. Queries are billed to our team project `ibm6500-team`.
+
+::: {.callout-note}
+## GA4 export basics I rely on throughout
+
+* **One row = one event.** `COUNT(*)` counts events, not users or sessions.
+* **Users** are counted with `COUNT(DISTINCT user_pseudo_id)` (a browser/device identifier, not a person).
+* **Sessions** have no single column. A session is identified by `user_pseudo_id` plus the `ga_session_id` event parameter, so counting sessions needs `UNNEST(event_params)`.
+* **Event parameters** are stored as an array of key/value pairs. Each value sits in one typed field: `string_value`, `int_value`, `float_value` or `double_value`. Picking the wrong type returns `NULL`.
+* **Date tables** are sharded by day (`events_YYYYMMDD`). Filtering on `_TABLE_SUFFIX` limits which tables are scanned, which keeps queries fast and cheap.
+* The sample dataset is **obfuscated**: some values appear as `<Other>` or `(data deleted)`, so totals will not match the live Google Analytics interface.
+:::
+
+# Setup
+
+```{r}
+#| label: setup
+library(DBI)
+library(bigrquery)
+
+# Run bq_auth() once interactively before rendering so the token is cached.
+con <- dbConnect(
+  bigquery(),
+  project = "bigquery-public-data",
+  dataset = "ga4_obfuscated_sample_ecommerce",
+  billing = "ibm6500-team"
+)
+```
+
+| Query | Skill coverage |
+|---|---|
+| Q1 | A. Filtering and scoping |
+| Q2 | A. Filtering and scoping, B. Grouping |
+| Q3 | B. Grouping and aggregation |
+| Q4 | B. Grouping and aggregation |
+| Q5 | C. UNNEST event parameters, B. Grouping |
+| Q6 | C. UNNEST event parameters, D. CTE |
+| Q7 | D. CTE (multi step funnel), C. UNNEST |
+| Q8 | E. Joining derived tables, D. CTE, C. UNNEST |
+
+# Query 1: Purchase events during the holiday peak (Filtering)
+
+```{sql}
+--| connection: con
+--| max.print: 10
+SELECT
+  PARSE_DATE('%Y%m%d', event_date)       AS event_date,
+  TIMESTAMP_MICROS(event_timestamp)      AS event_time,
+  user_pseudo_id,
+  ecommerce.transaction_id,
+  ecommerce.purchase_revenue_in_usd     AS revenue_usd,
+  device.category                       AS device_category,
+  geo.country
+FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
+WHERE _TABLE_SUFFIX BETWEEN '20201201' AND '20201224'
+  AND event_name = 'purchase'
+  AND ecommerce.purchase_revenue_in_usd > 0
+ORDER BY revenue_usd DESC
+LIMIT 100;
+```
+
+**Explanation.** This query answers: which individual purchases happened in the run up to Christmas, and which were the largest? It works by limiting the scan to December 1 to 24 with `_TABLE_SUFFIX`, keeping only `purchase` events with positive revenue, and returning event level detail (time, transaction ID, revenue, device, country). You would use it to spot check the purchase data before building summaries, for example to confirm transaction IDs and revenue look reasonable. Caveat: the revenue filter drops purchases with zero or missing revenue, which in this sample can include test or obfuscated transactions, so it is a view of revenue generating orders only.
+
+# Query 2: Mobile page views from the United States in one week (Filtering)
+
+```{sql}
+--| connection: con
+--| max.print: 10
+SELECT
+  PARSE_DATE('%Y%m%d', event_date)  AS event_date,
+  COUNT(*)                          AS page_view_events,
+  COUNT(DISTINCT user_pseudo_id)    AS users
+FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
+WHERE _TABLE_SUFFIX BETWEEN '20201214' AND '20201220'
+  AND event_name = 'page_view'
+  AND device.category = 'mobile'
+  AND geo.country = 'United States'
+GROUP BY event_date
+ORDER BY event_date;
+```
+
+**Explanation.** This query answers: how much mobile browsing did U.S. visitors do each day during the week of December 14, 2020? It combines a date scope with three filters (event name, device and country) and then summarizes the remaining rows by day. The output shows page view events and distinct users per day, so the ratio shows how many pages the average mobile user viewed. This is useful for checking whether the mobile experience held traffic during the last full shopping week before Christmas. Caveat: `COUNT(*)` counts page view events, not sessions, and a user who switches devices is counted once per device.
+
+# Query 3: Daily site summary (Grouping and aggregation)
+
+```{sql}
+--| connection: con
+--| max.print: 10
+SELECT
+  PARSE_DATE('%Y%m%d', event_date)                                AS event_date,
+  COUNT(*)                                                        AS total_events,
+  COUNT(DISTINCT user_pseudo_id)                                  AS users,
+  COUNTIF(event_name = 'page_view')                               AS page_views,
+  COUNTIF(event_name = 'purchase')                                AS purchases,
+  ROUND(SUM(IF(event_name = 'purchase',
+               ecommerce.purchase_revenue_in_usd, 0)), 2)         AS revenue_usd
+FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
+WHERE _TABLE_SUFFIX BETWEEN '20201101' AND '20210131'
+GROUP BY event_date
+ORDER BY event_date;
+```
+
+**Explanation.** This query builds one row per day across the full dataset with events, users, page views, purchases and revenue. It works by grouping every event by `event_date` and using conditional aggregates (`COUNTIF` and `SUM(IF(...))`) so several metrics come from a single scan. The result is a daily KPI table that can feed a trend chart or serve as the base of a dashboard. Caveat: the `users` column counts distinct users per day, so summing it across days double counts returning users.
+
+# Query 4: Users and purchasers by acquisition source/medium (Grouping and aggregation)
+
+```{sql}
+--| connection: con
+--| max.print: 10
+SELECT
+  traffic_source.source                                            AS first_user_source,
+  traffic_source.medium                                            AS first_user_medium,
+  COUNT(DISTINCT user_pseudo_id)                                   AS users,
+  COUNT(DISTINCT IF(event_name = 'purchase', user_pseudo_id, NULL)) AS purchasers,
+  ROUND(SAFE_DIVIDE(
+    COUNT(DISTINCT IF(event_name = 'purchase', user_pseudo_id, NULL)),
+    COUNT(DISTINCT user_pseudo_id)) * 100, 2)                      AS purchaser_rate_pct
+FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
+WHERE _TABLE_SUFFIX BETWEEN '20201201' AND '20201231'
+GROUP BY first_user_source, first_user_medium
+HAVING COUNT(DISTINCT user_pseudo_id) >= 100
+ORDER BY users DESC;
+```
+
+**Explanation.** This query answers: which acquisition channels bring in the most users in December, and what share of those users buy? It groups users by source and medium, counts distinct users and distinct purchasers, and uses `SAFE_DIVIDE` to compute a purchaser rate without divide by zero errors. `HAVING` removes tiny groups whose rates would be unstable. Caveat: `traffic_source` in the GA4 export is the **first touch** source that originally acquired the user, not the source of the current session, so this is a user acquisition view, not session attribution.
+
+# Query 5: Top pages by views (UNNEST event parameters)
+
+```{sql}
+--| connection: con
+--| max.print: 10
+SELECT
+  (SELECT value.string_value FROM UNNEST(event_params)
+     WHERE key = 'page_location')  AS page_location,
+  (SELECT value.string_value FROM UNNEST(event_params)
+     WHERE key = 'page_title')     AS page_title,
+  COUNT(*)                         AS page_views,
+  COUNT(DISTINCT user_pseudo_id)   AS users
+FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
+WHERE _TABLE_SUFFIX BETWEEN '20210101' AND '20210131'
+  AND event_name = 'page_view'
+GROUP BY page_location, page_title
+ORDER BY page_views DESC
+LIMIT 20;
+```
+
+**Explanation.** This query answers: which pages were viewed most in January 2021? Page URL and title are not columns; they live inside the `event_params` array, so each is pulled with a scalar subquery that unnests the array and matches the exact key. Both values are text, so `string_value` is the correct type. The output ranks the top 20 pages by page views and shows how many distinct users saw each. Caveat: `page_location` is the full URL including query strings, so the same page can appear on several rows; stripping parameters with `REGEXP_EXTRACT` would merge them.
+
+# Query 6: Sessions and engagement time by device (UNNEST + CTE)
+
+```{sql}
+--| connection: con
+--| max.print: 10
+WITH events AS (
+  SELECT
+    user_pseudo_id,
+    device.category AS device_category,
+    (SELECT value.int_value FROM UNNEST(event_params)
+       WHERE key = 'ga_session_id')        AS ga_session_id,
+    (SELECT value.int_value FROM UNNEST(event_params)
+       WHERE key = 'engagement_time_msec') AS engagement_time_msec
+  FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
+  WHERE _TABLE_SUFFIX BETWEEN '20201201' AND '20201231'
+),
+sessions AS (
+  SELECT
+    user_pseudo_id,
+    ga_session_id,
+    ANY_VALUE(device_category)                  AS device_category,
+    SUM(IFNULL(engagement_time_msec, 0)) / 1000  AS engaged_seconds
+  FROM events
+  WHERE ga_session_id IS NOT NULL
+  GROUP BY user_pseudo_id, ga_session_id
+)
+SELECT
+  device_category,
+  COUNT(*)                                AS sessions,
+  ROUND(AVG(engaged_seconds), 1)          AS avg_engaged_seconds,
+  ROUND(COUNTIF(engaged_seconds >= 10) / COUNT(*) * 100, 1) AS pct_sessions_10s_plus
+FROM sessions
+GROUP BY device_category
+ORDER BY sessions DESC;
+```
+
+**Explanation.** This query answers: how many sessions came from each device type in December, and how engaged were they? The first CTE extracts two integer parameters, `ga_session_id` and `engagement_time_msec`, using `int_value` because both are stored as numbers. The second CTE rolls events up to one row per session (user ID plus session ID) and totals engaged time. The final step compares devices on session count, average engaged seconds and the share of sessions with at least 10 seconds of engagement, a rough proxy for GA4's engaged session definition. Caveat: GA4's official engaged session also counts sessions with a conversion or two or more page views, so this simplified 10 second rule will undercount slightly.
+
+# Query 7: Session level purchase funnel (Multi step CTE)
+
+```{sql}
+--| connection: con
+--| max.print: 10
+WITH base AS (
+  SELECT
+    user_pseudo_id,
+    (SELECT value.int_value FROM UNNEST(event_params)
+       WHERE key = 'ga_session_id') AS ga_session_id,
+    event_name
+  FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
+  WHERE _TABLE_SUFFIX BETWEEN '20201201' AND '20201231'
+    AND event_name IN ('session_start', 'view_item', 'add_to_cart',
+                       'begin_checkout', 'purchase')
+),
+session_steps AS (
+  SELECT
+    user_pseudo_id,
+    ga_session_id,
+    MAX(IF(event_name = 'session_start', 1, 0))  AS s1_session,
+    MAX(IF(event_name = 'view_item', 1, 0))      AS s2_view_item,
+    MAX(IF(event_name = 'add_to_cart', 1, 0))    AS s3_add_to_cart,
+    MAX(IF(event_name = 'begin_checkout', 1, 0)) AS s4_checkout,
+    MAX(IF(event_name = 'purchase', 1, 0))       AS s5_purchase
+  FROM base
+  WHERE ga_session_id IS NOT NULL
+  GROUP BY user_pseudo_id, ga_session_id
+),
+funnel AS (
+  SELECT 1 AS step, 'Session start'  AS stage, SUM(s1_session)     AS sessions FROM session_steps UNION ALL
+  SELECT 2, 'View item',      SUM(s2_view_item)   FROM session_steps UNION ALL
+  SELECT 3, 'Add to cart',    SUM(s3_add_to_cart) FROM session_steps UNION ALL
+  SELECT 4, 'Begin checkout', SUM(s4_checkout)    FROM session_steps UNION ALL
+  SELECT 5, 'Purchase',       SUM(s5_purchase)    FROM session_steps
+)
+SELECT
+  step,
+  stage,
+  sessions,
+  ROUND(SAFE_DIVIDE(sessions, LAG(sessions) OVER (ORDER BY step)) * 100, 1)        AS pct_of_previous_step,
+  ROUND(SAFE_DIVIDE(sessions, FIRST_VALUE(sessions) OVER (ORDER BY step)) * 100, 1) AS pct_of_sessions
+FROM funnel
+ORDER BY step;
+```
+
+**Explanation.** This query answers: where do December shoppers drop out between arriving and buying? The `base` CTE keeps only the five funnel events and extracts the session ID, `session_steps` flags whether each session reached each step, and `funnel` stacks the step totals into one table. The final step uses window functions to show both step to step conversion and conversion from the start of the session. This structure is easy to reuse: a teammate can change the date range or add a step without rewriting the logic. Caveat: this is an **open** funnel, meaning a session counts at a step even if it skipped an earlier step, so later steps are not strictly a subset of earlier ones.
+
+# Query 8: Landing pages joined to purchase outcomes (Joining derived tables)
+
+```{sql}
+--| connection: con
+--| max.print: 10
+WITH landings AS (
+  SELECT
+    user_pseudo_id,
+    (SELECT value.int_value FROM UNNEST(event_params)
+       WHERE key = 'ga_session_id') AS ga_session_id,
+    REGEXP_EXTRACT(
+      (SELECT value.string_value FROM UNNEST(event_params)
+         WHERE key = 'page_location'),
+      r'^https?://[^/]+(/[^?#]*)')   AS landing_path
+  FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
+  WHERE _TABLE_SUFFIX BETWEEN '20201201' AND '20201231'
+    AND event_name = 'session_start'
+),
+session_purchases AS (
+  SELECT
+    user_pseudo_id,
+    (SELECT value.int_value FROM UNNEST(event_params)
+       WHERE key = 'ga_session_id') AS ga_session_id,
+    SUM(ecommerce.purchase_revenue_in_usd) AS revenue_usd
+  FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
+  WHERE _TABLE_SUFFIX BETWEEN '20201201' AND '20201231'
+    AND event_name = 'purchase'
+  GROUP BY user_pseudo_id, ga_session_id
+)
+SELECT
+  l.landing_path,
+  COUNT(*)                                          AS sessions,
+  COUNT(p.ga_session_id)                            AS purchase_sessions,
+  ROUND(SAFE_DIVIDE(COUNT(p.ga_session_id), COUNT(*)) * 100, 2) AS session_conv_rate_pct,
+  ROUND(IFNULL(SUM(p.revenue_usd), 0), 2)           AS revenue_usd
+FROM landings AS l
+LEFT JOIN session_purchases AS p
+  ON  l.user_pseudo_id = p.user_pseudo_id
+  AND l.ga_session_id  = p.ga_session_id
+WHERE l.ga_session_id IS NOT NULL
+GROUP BY l.landing_path
+HAVING COUNT(*) >= 200
+ORDER BY revenue_usd DESC
+LIMIT 20;
+```
+
+**Explanation.** This query answers: which landing pages start sessions that end in a purchase? It builds two derived tables, one with each session's landing path (from the `session_start` event, with the domain and query string removed) and one with purchase revenue per session, then joins them on the session key (`user_pseudo_id` plus `ga_session_id`). A `LEFT JOIN` keeps sessions that did not buy, so the conversion rate uses all sessions as the denominator. This is useful for deciding which entry pages deserve more traffic or optimization. Caveats: a session that crosses midnight can be split across daily tables, and obfuscated or `(data deleted)` page values are grouped together, so small pages are filtered out with `HAVING`.
+
+# Reflection
+
+The most important GA4 pattern in this pack is the scalar subquery `(SELECT value.<type> FROM UNNEST(event_params) WHERE key = '...')`. It returns exactly one value per event, so it never multiplies rows the way a cross join `UNNEST` would, and it forces me to choose the value type deliberately. The second habit is always defining the unit being counted (events, users or sessions) before writing an aggregate, since `COUNT(*)` on GA4 data almost never means users. These are the same building blocks our team will need for the analytics mart views in Milestone 5.
+
+```{r}
+#| label: disconnect
+#| include: false
+dbDisconnect(con)
+```
+
+# Appendix: Reproducibility and Publication Links {.unnumbered}
+
+* GitHub repository: <https://github.com/daisyxhernandez20-oss/ibm6500-ga4-sql-pack>
+* Published report: <https://daisyxhernandez20-oss.github.io/ibm6500-ga4-sql-pack/ga4-4-sql-pack.html>
