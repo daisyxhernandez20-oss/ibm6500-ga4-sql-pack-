@@ -317,5 +317,5 @@ dbDisconnect(con)
 
 # Appendix: Reproducibility and Publication Links {.unnumbered}
 
-* GitHub repository: <https://github.com/daisyxhernandez20-oss/ibm6500-ga4-sql-pack>
-* Published report: <https://daisyxhernandez20-oss.github.io/ibm6500-ga4-sql-pack/ga4-4-sql-pack.html>
+* GitHub repository: <https://github.com/daisyxhernandez20-oss/ibm6500-ga4-sql-pack->
+* Published report: <https://daisyxhernandez20-oss.github.io/ibm6500-ga4-sql-pack-/ga4-4-sql-pack.html>
